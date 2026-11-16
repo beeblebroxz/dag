@@ -10,6 +10,9 @@ every finding. The review itself changed nothing in the library.
   - Correctness 7 was fixed by walking the whole scenario stack.
   - Performance 2 and 3 improved as a side effect, to 2,666 bytes per node
     and about 4,000 ns per cached read.
+- **Added 2026-11-15:** two further performance findings, 4 and 5, and
+  real-workload numbers for 2 and 3, from profiling the `lattice` library
+  that is built on dag. See "Reported from lattice" at the end. All open.
 
 ## Suggested order
 
@@ -442,3 +445,99 @@ print(h.Total())           # 201.0  (expected 101.0, and it stays 201.0)
 - **Fix:** the same inheritance: in `_cleanup_object_nodes`, a dependent
   that this thread is still evaluating takes over the inputs of the dead
   nodes it read.
+
+## Reported from lattice, 2026-11-15
+
+Found while profiling `lattice` (a pricing and trading library built on dag)
+against dag at `bc8f07d`. Nothing in dag was changed. The snippets below need
+only dag; the timings are plain `perf_counter` loops on Python 3.9, not
+profiler output.
+
+### 4. Leaving a scenario throws away the base values it never changed
+
+```python
+import dag
+
+evals = [0]
+
+class M(dag.Model):
+    @dag.computed(dag.Input | dag.Overridable)
+    def X(self):
+        return 1.0
+
+    @dag.computed
+    def Slow(self):
+        evals[0] += 1
+        return self.X() * 2
+
+m = M()
+m.Slow()                   # evals == 1, value cached
+with dag.scenario():
+    m.X.override(5.0)
+    m.Slow()               # evals == 2, expected
+m.Slow()                   # evals == 3: the base value is computed again
+```
+
+Nothing about the base state changed, but the value cached before the
+scenario is gone, so a bump-and-reval costs two evaluations of everything
+downstream of the bumped input instead of one.
+
+- **Cause:** `Scenario.__exit__` (`core.py:1105`) reverts each override and
+  calls `invalidate_dependents`, and the override itself invalidated the same
+  nodes on the way in. The cache holds one value per node, so the base value
+  is overwritten by the scenario's value and then discarded.
+- **Effect in lattice:**
+  - A book of 200 options computing delta, gamma and vega as three cells:
+    each Greek's bump evicted the other two, so reading all three again with
+    nothing changed cost 1,400 valuations instead of none.
+  - Eleven stress scenarios over the same book cost 4,400 valuations where
+    about 2,400 would do: the whole book is repriced at base before each one.
+- **Worked around in lattice** by computing a position's Greeks inside a
+  single cell and by valuing the base once and passing it to each stress.
+  Both are restrictions on how models may be written, and the first is easy
+  to break without noticing: nothing fails, it just gets slow.
+- **Direction:** keep the base value for the nodes a scenario touches and put
+  it back on exit when no base input changed in between. Either stash each
+  node's cached value the first time a scenario layer invalidates it and
+  restore it in `__exit__`, or hold scenario results in a per-layer cache
+  (scenarios already have a `layer_id`) so the base cache is never written.
+  Not designed or tested here. Any version has to keep the behaviour fixed
+  under "An on-graph scenario leaves its node deaf to later changes" above:
+  a node that ran a scenario must still hear later changes to its inputs.
+
+### 5. `set()` costs 6 to 13 µs
+
+Setting an input on 20,000 objects: 13.2 µs each when the node is created by
+the call, 6.4 µs each on a node that already exists.
+
+- **Cause:** `set()` (`decorators.py:152`) allocates an accessor, validates
+  its arguments, builds and hashes a `NodeKey`, takes the registry lock, then
+  walks dependents and queues a subscription even when the node has neither.
+  - `_validate_args` (`decorators.py:263`) runs `inspect.Signature.bind` on
+    every call: 1.5 µs, about a quarter of a `set()` on an existing node, to
+    check an argument list that is empty for almost every cell.
+  - Creating the node costs the other 7 µs: the dataclass, its two sets, its
+    weak reference and its `threading.Condition` (performance 2).
+- **Effect in lattice:** recording one trade makes about 14 `set()` calls on
+  new objects and takes about 0.2 ms, nearly all of it inside dag. 20,000
+  trades take 4.1 s. This is now the slowest thing lattice does, and nothing
+  on the lattice side can reduce it short of not using models for trades.
+- **Direction:** decide once per descriptor whether a cell takes parameters,
+  and skip the bind when it does not and `args == ()`. Skip the dependent
+  walk and the subscription queue for a node with no outputs and no
+  watchers. Performance 2 and 3 cover the rest.
+
+### Performance 2 and 3 in a real workload
+
+Both are still open, and both now show up directly in lattice:
+
+- **Cached reads (3):** a book's P&L is a sum over its positions, so after a
+  price tick each affected book re-reads about 250 cached position values
+  three times over. With 20 books that is 50 ms per tick, almost all of it
+  the 4 µs per cached read rather than any calculation.
+- **Node creation (2):** the first read of 20 books' summary values takes
+  340 ms, against 0.7 ms once the nodes exist. Every position contributes
+  about ten nodes, each built the first time it is read.
+
+A lock-free fast path for a valid node with no active override, as suggested
+under 3, would help the first of these most.

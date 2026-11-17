@@ -342,3 +342,113 @@ class TestParameterizedMutators:
 
         c.Rate.set(0.10, '1Y')
         assert c.OneYearDF() == 1.0 / 1.10
+
+
+class TestDefaultArguments:
+    """A call that leaves out a defaulted argument is the same node as the
+    call that spells it out (review 2026-11-09, correctness 4)."""
+
+    def setup_method(self):
+        dag.reset()
+
+    @staticmethod
+    def _curve():
+        calls = []
+
+        class Curve(dag.Model):
+            @dag.computed(dag.Input | dag.Overridable)
+            def Rate(self, tenor="1Y"):
+                calls.append(tenor)
+                return 0.05
+
+            @dag.computed
+            def Discount(self, start, end=10, step=1):
+                return (start, end, step)
+
+        return Curve(), calls
+
+    def test_both_spellings_share_one_cached_value(self):
+        curve, calls = self._curve()
+        assert curve.Rate() == curve.Rate("1Y") == 0.05
+        assert calls == ["1Y"]
+
+    def test_set_without_the_argument_is_seen_with_it(self):
+        curve, _ = self._curve()
+        curve.Rate.set(0.10)
+        assert curve.Rate() == 0.10
+        assert curve.Rate("1Y") == 0.10
+
+    def test_set_with_the_argument_is_seen_without_it(self):
+        curve, _ = self._curve()
+        curve.Rate.set(0.10, "1Y")
+        assert curve.Rate() == 0.10
+
+    def test_other_arguments_are_other_nodes(self):
+        curve, _ = self._curve()
+        curve.Rate.set(0.10)
+        assert curve.Rate("2Y") == 0.05
+
+    def test_override_watch_and_clear_use_the_same_node(self):
+        curve, _ = self._curve()
+        seen = []
+
+        def on_change(node):
+            seen.append(node.key.args)
+
+        curve.Rate()
+        curve.Rate.watch(on_change)
+        with dag.scenario():
+            curve.Rate.override(0.20, "1Y")
+            assert curve.Rate() == 0.20
+        dag.flush()
+        assert seen == [("1Y",)]
+
+        curve.Rate.set(0.10, "1Y")
+        curve.Rate.clearValue()
+        assert curve.Rate("1Y") == 0.05
+
+    def test_partly_defaulted_calls(self):
+        curve, _ = self._curve()
+        assert curve.Discount(1) == (1, 10, 1)
+        node = curve.Discount._get_or_create_node((1,))
+        assert node.key.args == (1, 10, 1)
+        assert curve.Discount._get_or_create_node((1, 10)) is node
+        assert curve.Discount._get_or_create_node((1, 10, 1)) is node
+        assert curve.Discount._get_or_create_node((1, 10, 2)) is not node
+
+    def test_branch_override_uses_the_same_node(self):
+        curve, _ = self._curve()
+        b = dag.Branch()
+        b.override(curve, "Rate", 0.30)
+        b.override(curve, "Rate", 0.40, ("1Y",))
+        with b:
+            assert curve.Rate() == 0.40
+        assert curve.Rate() == 0.05
+
+    def test_missing_required_argument_is_still_an_error(self):
+        curve, _ = self._curve()
+        with pytest.raises(dag.EvaluationError):
+            curve.Discount()
+
+    def test_unhashable_default_keeps_the_arguments_as_written(self):
+        class Model(dag.Model):
+            @dag.computed
+            def Total(self, values=[1, 2, 3]):
+                return sum(values)
+
+        assert Model().Total() == 6
+
+    def test_equal_arguments_share_a_node(self):
+        """Arguments are compared the way dict keys are, as with
+        functools.lru_cache: 1, 1.0 and True are one argument. A cell that
+        must tell them apart should not take them as arguments."""
+
+        class Model(dag.Model):
+            @dag.computed
+            def Show(self, x):
+                return repr(x)
+
+        m = Model()
+        assert m.Show(1) == "1"
+        assert m.Show(1.0) == "1"
+        assert m.Show(True) == "1"

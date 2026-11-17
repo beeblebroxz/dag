@@ -960,3 +960,148 @@ class TestChangeDuringEvaluation:
         assert errors == []
         assert stale == 0
         assert m.Total() == 3 * 1500
+
+
+class TestInvalidationRaces:
+    """Two races between an invalidation and something else in progress,
+    found while fixing the items left open by the 2026-11-09 review. Either
+    could leave a cached result above an input that had since changed."""
+
+    def setup_method(self):
+        dag.reset()
+
+    @staticmethod
+    def _chain():
+        class Model(dag.Model):
+            @dag.computed(dag.Input | dag.Overridable)
+            def X(self):
+                return 1
+
+            @dag.computed(dag.Input)
+            def Y(self):
+                return 0
+
+            @dag.computed
+            def Slow(self):
+                return self.X() * 2
+
+            @dag.computed
+            def Mid(self):
+                return self.Slow() + self.Y()
+
+            @dag.computed
+            def Top(self):
+                return self.Mid() + 0
+
+        return Model()
+
+    def test_walk_passes_an_invalid_node_while_another_walk_is_in_progress(self):
+        """Another thread's walk has reset Mid and not yet reached Top. A
+        walk on this thread must not stop at Mid, or the caller would go on
+        to read the old Top. Simulated by registering a walk by hand."""
+        from dag.core import DagManager
+
+        m = self._chain()
+        assert m.Top() == 2
+        manager = DagManager.get_instance()
+
+        m.Mid._node.invalidate()       # the other walk got this far
+        manager._walks.append(None)
+        try:
+            m.X.set(5)
+        finally:
+            manager._walks.pop()
+
+        assert m.Top._node.state.name == 'INVALID'
+        assert m.Top() == 10
+
+    def test_walk_stops_at_an_invalid_node_otherwise(self):
+        from dag.core import DagManager
+
+        m = self._chain()
+        assert m.Top() == 2
+        top = m.Top._node
+        m.Mid._node.invalidate()
+        before = top._invalidation_count
+        m.X.set(5)
+        assert top._invalidation_count == before
+        assert DagManager.get_instance()._walks == []
+
+    def test_invalidate_without_the_lock_does_not_erase_an_evaluation(self):
+        """When the state lock is busy, invalidate() flips the state without
+        it. That must leave an EVALUATING node alone: a node that looked
+        INVALID mid-evaluation would stop later walks short of its
+        dependents."""
+        from dag import core
+
+        m = self._chain()
+        assert m.Top() == 2
+        mid, top = m.Mid._node, m.Top._node
+        mid._state = core.NodeState.EVALUATING
+        mid._evaluating_thread_id = -1
+
+        holding, release = threading.Event(), threading.Event()
+
+        def hold_the_lock():
+            with core._state_lock:
+                holding.set()
+                release.wait(5)
+
+        holder = threading.Thread(target=hold_the_lock)
+        holder.start()
+        holding.wait(5)
+        try:
+            mid.invalidate()
+            top.invalidate()
+        finally:
+            release.set()
+            holder.join(5)
+
+        assert mid.state is core.NodeState.EVALUATING
+        assert top.state is core.NodeState.INVALID
+
+    def test_sets_from_another_thread_while_bumping_in_scenarios(self):
+        """One thread bumps and reprices in scenarios while another sets an
+        input whenever no scenario is active. Once both stop, the cache
+        must agree with the last value set."""
+        import sys
+
+        m = self._chain()
+        assert m.Top() == 2
+        stop = threading.Event()
+        errors = []
+
+        def setter():
+            y = 0
+            try:
+                while not stop.is_set():
+                    y += 1
+                    try:
+                        m.Y.set(y)
+                    except dag.ConcurrentScenarioError:
+                        pass
+            except Exception as e:  # pragma: no cover - reported below
+                errors.append(e)
+
+        old_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-5)
+        try:
+            worker = threading.Thread(target=setter)
+            worker.start()
+            deadline = time.time() + 1.0
+            loops = 0
+            while time.time() < deadline:
+                loops += 1
+                with dag.scenario():
+                    m.X.override(5)
+                    if loops % 2:
+                        m.Top()
+                m.Top()
+            stop.set()
+            worker.join(5)
+        finally:
+            sys.setswitchinterval(old_interval)
+
+        assert errors == []
+        assert m.Slow() == 2
+        assert m.Top() == m.Mid() == 2 + m.Y()

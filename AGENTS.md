@@ -233,8 +233,8 @@ with dag.branch() as b2:
 ### When to Use the DAG
 
 **Memory Overhead:**
-- DAG computed functions have overhead (~40 bytes per function + hash table entry)
-- Persisted functions have additional overhead (~100-150 bytes)
+- A node costs about 470 bytes (measured on CPython 3.9: the node, its key, and its entries in the registry), plus its cached value and one set per node that has edges
+- A cached read costs about 0.9 µs, against about 0.05 µs for a plain method call; `set()` on an existing node about 1.6 µs
 
 **Best Practices:**
 - **Don't use DAG computed functions for trivial computations** - use plain Python functions for abstraction

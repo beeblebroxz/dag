@@ -172,6 +172,8 @@ The parser guesses at references to other computed functions starting from known
 - Overrides can be nested arbitrarily
 - Overrides hold a hard reference to the object (prevents garbage collection during override)
 - Override sets can be captured, serialized, and reapplied independently
+- Leaving a scenario puts back the results its overrides displaced, so a bump-and-reval costs one valuation and the base values stay cached. A result is not put back if anything it depends on was set, cleared, invalidated or released while the scenario was active
+- `dag.apply_overrides(...)` applies its overrides when the returned scenario is entered, not when it is created
 
 ### Inverse Functions
 
@@ -233,8 +235,8 @@ with dag.branch() as b2:
 ### When to Use the DAG
 
 **Memory Overhead:**
-- DAG computed functions have overhead (~40 bytes per function + hash table entry)
-- Persisted functions have additional overhead (~100-150 bytes)
+- A node costs about 470 bytes (measured on CPython 3.9: the node, its key, and its entries in the registry), plus its cached value and one set per node that has edges
+- A cached read costs about 0.9 µs, against about 0.05 µs for a plain method call; `set()` on an existing node about 1.6 µs
 
 **Best Practices:**
 - **Don't use DAG computed functions for trivial computations** - use plain Python functions for abstraction
@@ -247,6 +249,8 @@ with dag.branch() as b2:
       return DataType(self.a, self.b)  # One node instead of two
   ```
 - **Computed functions cache based on arguments** - each unique value creates a node
+  - Defaults are filled in first, so `Rate()` and `Rate('1Y')` are one node when `'1Y'` is the default
+  - Arguments are compared the way dict keys are (as in `functools.lru_cache`): `1`, `1.0` and `True` are the same argument
 - **Use lambdas as return values** to avoid creating excessive parameterized nodes
 
 ---
@@ -262,6 +266,19 @@ reference somewhere for as long as the watch should live. Use
 
 ### Node States
 Nodes can be: `INVALID`, `EVALUATING`, `VALID`, `ERROR`
+
+### Dependency Depth
+Evaluation follows dependencies with ordinary Python calls, about three stack
+frames per node, so a chain deeper than roughly a third of
+`sys.getrecursionlimit()` cannot be evaluated. It raises one
+`RecursionDepthError` (a subclass of `EvaluationError`) that names the limit,
+and `Optional` does not turn it into `NO_VALUE`.
+
+### Locking
+Node state is guarded by one module-level lock (`core._state_lock`), held only
+for state transitions and never while a computed function runs. A cached read
+takes no lock. Invalidation never waits for a lock, because it can run from a
+garbage-collection callback.
 
 ### Cycle Detection
 Cycles are detected during evaluation and raise `CycleError` (wrapped in `EvaluationError`). Mutually-dependent nodes evaluated from two threads are caught by a wait-for-graph check and also raise `CycleError` instead of deadlocking.

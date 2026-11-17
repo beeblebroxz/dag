@@ -83,3 +83,22 @@ class EvaluationError(DagError):
         super().__init__(f"Error evaluating '{func_name}': {original_error}")
 
 
+class RecursionDepthError(EvaluationError):
+    """Raised when a chain of dependencies is too deep for Python's stack.
+
+    Evaluation follows dependencies with ordinary Python calls, a few frames
+    per node, so a chain several hundred nodes deep reaches the interpreter's
+    recursion limit. This is raised once, from the node that hit the limit,
+    and passes through the nodes above it unwrapped.
+    """
+
+    def __init__(self, func_name: str, original_error: Exception, limit: int):
+        self.limit = limit
+        super().__init__(func_name, original_error)
+        self.args = (
+            f"Python's recursion limit ({limit}) was reached while evaluating "
+            f"'{func_name}'. Evaluation uses about three stack frames per "
+            "node, so a chain of dependencies this deep needs a higher limit "
+            "(sys.setrecursionlimit) or a calculation that iterates inside "
+            "one computed function instead of chaining through many.",
+        )

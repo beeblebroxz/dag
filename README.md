@@ -111,6 +111,11 @@ with dag.scenario():
 print(opt.Intrinsic())  # 0.0 (reverted)
 ```
 
+Leaving a scenario puts back the results its overrides displaced, so the last
+line above reads a cached value: a bump-and-reval costs one valuation, not
+two. A result is recomputed instead if anything it depends on was set,
+cleared, invalidated or released while the scenario was active.
+
 > **Concurrency:** scenarios (and branches) are single-threaded. While one is
 > active on a thread, evaluating or mutating the DAG from another thread raises
 > `ConcurrentScenarioError` instead of risking inconsistent (cache-poisoned)
@@ -215,6 +220,17 @@ p = Portfolio()
 p.Price.set(155.0, "AAPL")   # targets the Price("AAPL") node
 p.TotalValue()                # 295.0
 ```
+
+Two calls are the same node when their arguments are equal once defaults are
+filled in: with `def Rate(self, tenor="1Y")`, `Rate()` and `Rate("1Y")` share
+one cached value and one `set`. Arguments are compared the way dict keys are,
+so `1`, `1.0` and `True` are also one argument.
+
+Evaluation follows dependencies with ordinary Python calls, about three stack
+frames per node. A chain deeper than roughly a third of
+`sys.getrecursionlimit()` (a parameterized cell that calls itself with `n - 1`
+a few hundred times, say) raises `dag.RecursionDepthError`; raise the limit, or
+iterate inside one computed function.
 
 ### Registry Pattern
 

@@ -3,16 +3,18 @@
 A read of the whole library at commit `15c76ad`, followed by a reproduction of
 every finding. The review itself changed nothing in the library.
 
-- **Status:** fixed after the review, in `dag/core.py` and `dag/state.py`,
-  each with regression tests: correctness 1, 2, 3, 5, 6 and 7, performance
-  1, and all three findings under "Found while fixing" at the end.
-  Still open: correctness 4 and 8, performance 2 and 3.
-  - Correctness 7 was fixed by walking the whole scenario stack.
-  - Performance 2 and 3 improved as a side effect, to 2,666 bytes per node
-    and about 4,000 ns per cached read.
+- **Status:** every finding is fixed, each with regression tests.
+  - Fixed after the review, in `dag/core.py` and `dag/state.py`:
+    correctness 1, 2, 3, 5, 6 and 7, performance 1, and the first three
+    findings under "Found while fixing".
+    - Correctness 7 was fixed by walking the whole scenario stack.
+  - Fixed 2026-11-15: correctness 4 and 8, performance 2, 3, 4 and 5, and
+    two more races found on the way. See "Fixed 2026-11-15" at the end.
 - **Added 2026-11-15:** two further performance findings, 4 and 5, and
   real-workload numbers for 2 and 3, from profiling the `lattice` library
-  that is built on dag. See "Reported from lattice" at the end. All open.
+  that is built on dag. See "Reported from lattice". Fixed the same day.
+- The sections below describe each finding as it was found. Line numbers
+  refer to the commit reviewed, not to the code as it is now.
 
 ## Suggested order
 
@@ -541,3 +543,125 @@ Both are still open, and both now show up directly in lattice:
 
 A lock-free fast path for a valid node with no active override, as suggested
 under 3, would help the first of these most.
+
+## Fixed 2026-11-15
+
+The six findings still open, at `850af4c`. Measured with the review's own
+loops on CPython 3.9:
+
+| | Before | After |
+|---|---:|---:|
+| Bytes per node (performance 2) | 2,667 | 467 |
+| Cached read (performance 3) | 3,920 ns | 880 ns |
+| First read of a node | 14.1 µs | 6.8 µs |
+| `set()`, new node (performance 5) | 13.3 µs | 4.3 µs |
+| `set()`, existing node (performance 5) | 6.2 µs | 1.6 µs |
+| Evaluations in the performance 4 snippet | 3 | 2 |
+
+The lattice workloads, measured again on 2026-11-16 with lattice at
+`3f4cf34` unchanged (its workarounds still in place):
+
+| | Before | After |
+|---|---:|---:|
+| Recording a trade | about 0.2 ms | 0.07 ms |
+| Price tick, one symbol | 0.9 ms | 0.35 ms |
+| Book Greeks after one instrument ticks (200 options) | 5.8 ms | 1.5 ms |
+| `run_all_scenarios` (200 options) | 574 ms | 269 ms |
+
+### Correctness 4: default arguments
+
+- Arguments are completed with the function's defaults before the key is
+  built, in every path (call, `set`, `override`, `watch`, `unwatch`,
+  `invalidate`, `clearValue`, `Branch.override`). `Rate()` and `Rate("1Y")`
+  are one node.
+- A function with an unhashable default keeps its arguments as written.
+- **Not changed:** `1`, `1.0` and `True` still share a node. Keys compare
+  the way dict keys do, as `functools.lru_cache` does by default. Typed keys
+  would split `Rate(1)` from `Rate(numpy.int64(1))`, which is a worse
+  surprise for this library. The behaviour is now documented and pinned by
+  a test; reverse it there if typed keys are wanted.
+
+### Correctness 8: deep chains
+
+- A chain too deep for the stack raises one `RecursionDepthError` (a
+  subclass of `EvaluationError`) that names the limit and passes through
+  the levels above unwrapped. `Optional` does not turn it into `NO_VALUE`.
+- The limit itself is unchanged: about a third of
+  `sys.getrecursionlimit()`.
+- A node can no longer be left EVALUATING when the handler itself runs out
+  of stack, and the nodes evaluate normally once the limit is raised.
+
+### Performance 2, 3 and 5: node size, cached reads, `set()`
+
+- `Node` uses `__slots__`, creates its edge sets on first use, and no
+  longer owns a `threading.Condition`: one lock and one condition serve
+  every node, held for state transitions only.
+- `NodeKey` is a named tuple, so building and hashing it happen in C.
+- A cached read takes no lock: the node is looked up with a plain dict
+  read, and an override, a set value or a valid result is returned without
+  entering the locked path.
+- `set()`, `watch()` and the rest skip `Signature.bind` for a cell that
+  takes no parameters. `set()` skips the walk for a node nobody has read,
+  and the subscription queue for a node nobody watches.
+- A cached read is still about 16 times a plain method call. What remains
+  is the accessor object built for every `obj.Cell` access and the calls
+  around the lookup.
+
+### Performance 4: base values survive a scenario
+
+- An override keeps the results it displaces (`Scenario._stash`), and the
+  scenario puts them back when it exits. This is the first of the two
+  directions suggested; results computed inside a scenario still overwrite
+  the base cache while it runs.
+- A result is put back only if nothing it depends on was set, cleared,
+  invalidated or released in the meantime, and only if each of its inputs
+  shows exactly what it showed when the result was computed: the same
+  override, the same set value, or the very same cached result. Nested
+  scenarios each put back their own level.
+- The second condition replaced a weaker one (each input holds *a* result
+  again) on 2026-11-16. With inputs chosen by a value, a cell recomputed
+  inside a scenario can stop leading to an input it used to read; a `set()`
+  of that input then never reached a result kept further up, and the
+  scenario put it back stale. Found by a second randomized test
+  (`TestInputsChosenByAValue`), with two fixed reproductions beside it.
+- A node that ran a scenario still hears later changes to its inputs: the
+  on-graph tests are unchanged and pass, and the three-Greeks case from
+  lattice is a test (five valuations, then none on re-reading).
+- `dag.apply_overrides()` now applies its overrides when the returned
+  scenario is entered rather than when it is created. Before, they took
+  effect outside any `with` block and stayed if the block was never
+  entered.
+- Checked with a randomized test that compares every value read against a
+  plain recomputation, across nested scenarios, sets, clears, on-graph
+  bumps and released objects (`tests/test_scenario_restore.py`). It found
+  one stale result in the first version of this change.
+- The lattice workarounds (Greeks in one cell, base valued once and passed
+  to each stress) should no longer be needed. Not verified in lattice.
+
+### Found while fixing: a walk could stop short of another walk's work (fixed)
+
+- **Present at `850af4c`.** With one thread bumping in scenarios and
+  another calling `set()` between them, 5 of 45 six-second runs ended with
+  a cached value that no longer matched its input, permanently.
+- **Cause:** a walk stops at an INVALID node, on the grounds that its
+  dependents were invalidated when it became INVALID. A walk on another
+  thread resets a node before it reaches the node's dependents, so for a
+  moment that is not true, and the first walk's caller could go on to read
+  a dependent that was about to be discarded.
+- **Fix:** walks register themselves while they run (`DagManager._walks`),
+  and a walk that meets an INVALID node while another walk is in progress
+  continues through it.
+
+### Found while fixing: invalidation could erase an evaluation in progress (fixed)
+
+- **Cause:** when a node's lock is busy, `Node.invalidate` flips the state
+  without it. That was a check followed by a write, so the write could land
+  on an EVALUATING that another thread had published in between. The node
+  then looked INVALID while its evaluation was still running, the next walk
+  stopped at it, and its caller kept a result computed from the old input.
+- **Present at `850af4c` in principle;** sharing one lock between all nodes
+  made the lock busy far more often, which is how it showed up.
+- **Fix:** every write of a node's state is made under a lock that guards
+  nothing else (`core._flip_lock`) and is never held across anything that
+  could wait or run a callback, so the flip can no longer overwrite a newer
+  state.

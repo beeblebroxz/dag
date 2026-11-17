@@ -63,6 +63,7 @@ from .exceptions import (
     DagError,
     DependencyError,
     EvaluationError,
+    RecursionDepthError,
     UntrackedError,
     SetValueError,
     OverrideError,
@@ -141,6 +142,7 @@ __all__ = [
     "ScenarioError",
     "ConcurrentScenarioError",
     "EvaluationError",
+    "RecursionDepthError",
 ]
 
 

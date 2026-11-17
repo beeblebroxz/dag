@@ -131,6 +131,9 @@ class Branch:
         branch is entered are applied on entry.
         """
         accessor = _overridable_accessor(obj, method_name)
+        # Keyed by the arguments with defaults filled in, as nodes are, so
+        # two spellings of one call are one override.
+        args = accessor._descriptor.normalize_args(args)
         self._overrides[(id(obj), method_name, args)] = Override(
             obj=obj, method_name=method_name, value=value, args=args
         )
@@ -252,7 +255,11 @@ def apply_overrides(override_set: OverrideSet) -> Scenario:
             result = obj.Price()
     """
     ctx = create_scenario()
-    override_set.apply(ctx)
+    # Validated now, applied when the scenario is entered: an override is
+    # only in effect inside its ``with`` block.
+    for override in override_set.overrides:
+        accessor = _overridable_accessor(override.obj, override.method_name)
+        ctx.defer_tweak(accessor._get_or_create_node(override.args), override.value)
     return ctx
 
 def untracked(func: Callable[[], Any]) -> Any:

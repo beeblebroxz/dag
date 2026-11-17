@@ -2,7 +2,11 @@
 Tests for edge cases and boundary conditions.
 """
 
+import contextlib
 import gc
+
+import pytest
+
 import dag
 
 
@@ -1009,3 +1013,188 @@ class TestOptionalDoesNotHideModelErrors:
         m = Model()
         assert m.Direct() is dag.NO_VALUE
         assert m.Indirect() is dag.NO_VALUE
+
+
+class TestDependencyDepth:
+    """A chain too deep for the interpreter's stack fails with one error
+    that says so (review 2026-11-09, correctness 8)."""
+
+    def setup_method(self):
+        dag.reset()
+
+    @staticmethod
+    def _chain():
+        class Chain(dag.Model):
+            @dag.computed
+            def F(self, n):
+                return 0 if n == 0 else self.F(n - 1) + 1
+
+            @dag.computed(dag.Optional)
+            def Maybe(self, n):
+                return self.F(n)
+
+        return Chain()
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _room_for(frames):
+        """Lower the recursion limit to ``frames`` above the current depth,
+        so the tests need only a short chain and a shallow stack."""
+        import inspect
+        import sys
+
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(len(inspect.stack()) + frames)
+        try:
+            yield sys.getrecursionlimit()
+        finally:
+            sys.setrecursionlimit(limit)
+
+    def test_one_error_naming_the_limit(self):
+        chain = self._chain()
+        with self._room_for(150) as limit:
+            with pytest.raises(dag.RecursionDepthError) as info:
+                chain.F(100)
+
+        error = info.value
+        assert isinstance(error, dag.EvaluationError)
+        assert error.limit == limit
+        assert str(limit) in str(error)
+        assert "setrecursionlimit" in str(error)
+        # Not wrapped again at each of the levels it passed through.
+        assert isinstance(error.original_error, RecursionError)
+        assert "Error evaluating" not in str(error)
+
+    def test_optional_does_not_turn_it_into_no_value(self):
+        chain = self._chain()
+        with self._room_for(150):
+            with pytest.raises(dag.RecursionDepthError):
+                chain.Maybe(100)
+
+    def test_chain_evaluates_once_the_limit_allows(self):
+        from dag.core import DagManager, NodeState
+
+        chain = self._chain()
+        with self._room_for(150):
+            with pytest.raises(dag.RecursionDepthError):
+                chain.F(100)
+
+        states = {node.state for node in DagManager.get_instance()._nodes.values()}
+        assert NodeState.EVALUATING not in states
+
+        assert chain.F(100) == 100
+        assert chain.Maybe(100) == 100
+
+
+class TestNodeCost:
+    """What a node and a read cost (review 2026-11-09, performance 2, 3
+    and 5). Structural checks rather than timings."""
+
+    def setup_method(self):
+        dag.reset()
+
+    @staticmethod
+    def _model():
+        class Model(dag.Model):
+            @dag.computed(dag.Input)
+            def X(self):
+                return 1
+
+            @dag.computed
+            def Double(self):
+                return self.X() * 2
+
+            @dag.computed
+            def Square(self, n):
+                return n * n
+
+        return Model()
+
+    def test_node_has_no_instance_dict_or_lock_of_its_own(self):
+        m = self._model()
+        m.Double()
+        node = m.Double._node
+        assert not hasattr(node, '__dict__')
+        assert not hasattr(node, '_condition')
+        assert not hasattr(m.Double, '__dict__')
+
+    def test_edge_sets_are_created_on_demand(self):
+        m = self._model()
+        m.X.set(5)
+        node = m.X._node
+        assert node._inputs is None and node._outputs is None
+        assert node.inputs == set() and node.outputs == set()
+
+        m.Double()
+        assert {key.method_name for key in node.outputs} == {'Double'}
+        assert {key.method_name for key in m.Double._node.inputs} == {'X'}
+
+    def test_node_memory(self):
+        import gc
+        import tracemalloc
+
+        m = self._model()
+        count = 5000
+        gc.collect()
+        tracemalloc.start()
+        before = tracemalloc.get_traced_memory()[0]
+        for n in range(count):
+            m.Square(n)
+        after = tracemalloc.get_traced_memory()[0]
+        tracemalloc.stop()
+        # About 470 bytes when measured; 3,354 before the review. The bound
+        # leaves room for other Python versions.
+        assert (after - before) / count < 900
+
+    def test_cached_read_takes_no_lock(self):
+        from dag import core
+
+        m = self._model()
+        assert m.Double() == 2
+
+        class Forbidden:
+            def acquire(self, *args, **kwargs):
+                raise AssertionError("cached read took the state lock")
+
+            __enter__ = acquire
+
+            def __exit__(self, *exc):
+                return False
+
+        manager = core.DagManager.get_instance()
+        real_state_lock, real_nodes_lock = core._state_lock, manager._nodes_lock
+        core._state_lock = manager._nodes_lock = Forbidden()
+        try:
+            assert m.Double() == 2
+            assert m.X() == 1
+        finally:
+            core._state_lock, manager._nodes_lock = real_state_lock, real_nodes_lock
+
+    def test_set_on_a_cell_without_parameters_does_not_bind_the_signature(self):
+        m = self._model()
+        descriptor = type(m).X
+
+        class Unbindable:
+            parameters = descriptor.signature.parameters
+
+            def bind(self, *args, **kwargs):
+                raise AssertionError("signature bound for a cell with no parameters")
+
+        real = descriptor.signature
+        descriptor.signature = Unbindable()
+        try:
+            m.X.set(3)
+            m.X.watch(print)
+            m.X.clearValue()
+        finally:
+            descriptor.signature = real
+
+        with pytest.raises(TypeError):
+            m.X.set(3, 'unexpected')
+
+    def test_set_on_an_unread_node_still_reaches_later_readers(self):
+        m = self._model()
+        m.X.set(3)        # nobody has read X: nothing to walk
+        assert m.Double() == 6
+        m.X.set(4)        # now somebody has
+        assert m.Double() == 8

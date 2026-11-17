@@ -41,7 +41,7 @@ from typing import (
     cast,
 )
 
-from .core import DagManager, Node
+from .core import DagManager, Node, NodeKey
 from .exceptions import SetValueError, OverrideError
 from .flags import Input, Overridable, Flags
 from .parser import Dependency, DependencyParseResult, parse_dependency_result
@@ -89,9 +89,61 @@ class ComputedFunctionDescriptor:
             self.signature: Optional[inspect.Signature] = inspect.signature(func)
         except (ValueError, TypeError):
             self.signature = None
+        # Whether the function takes nothing but ``self``, which is true of
+        # almost every cell. Decided once here so that set/override/watch
+        # with no arguments can skip binding the signature on every call.
+        self.takes_no_args: bool = (
+            self.signature is not None and len(self.signature.parameters) == 1
+        )
+        # Defaults of the trailing positional parameters, used to give
+        # ``Rate()`` and ``Rate('1Y')`` the same node when '1Y' is the
+        # default. None when there are no defaults to apply.
+        self._positional_count: int = 0
+        self._defaults: Optional[Tuple[Any, ...]] = self._positional_defaults()
 
         # Copy function metadata
         functools.update_wrapper(cast(Any, self), func)
+
+    def _positional_defaults(self) -> Optional[Tuple[Any, ...]]:
+        """Return the default of every positional parameter after ``self``
+        (``inspect.Parameter.empty`` where there is none), or None if no
+        parameter has a default or a default cannot be part of a node key."""
+        if self.signature is None:
+            return None
+        positional = [
+            param
+            for param in list(self.signature.parameters.values())[1:]
+            if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
+        ]
+        self._positional_count = len(positional)
+        defaults = tuple(param.default for param in positional)
+        if all(default is inspect.Parameter.empty for default in defaults):
+            return None
+        try:
+            hash(defaults)
+        except TypeError:
+            # An unhashable default cannot be used in a key. Leave such
+            # calls keyed by the arguments as written.
+            return None
+        return defaults
+
+    def normalize_args(self, args: Tuple[Any, ...]) -> Tuple[Any, ...]:
+        """Fill in defaults for trailing arguments that were left out, so
+        that every spelling of the same call maps to the same node.
+
+        Argument lists the function would reject are returned unchanged: the
+        call itself (or ``_validate_args``) reports them.
+        """
+        defaults = self._defaults
+        if defaults is None:
+            return args
+        given = len(args)
+        if given >= self._positional_count:
+            return args
+        missing = defaults[given:]
+        if inspect.Parameter.empty in missing:
+            return args
+        return args + missing
 
     def __get__(self, obj: Optional[Model], objtype=None) -> Union[ComputedFunctionDescriptor, ComputedFunctionAccessor]:
         if obj is None:
@@ -124,10 +176,14 @@ class ComputedFunctionAccessor:
     - watch() - register a callback for invalidation
     """
 
+    # One accessor is created for every ``obj.Cell`` attribute access, so it
+    # is kept as small and as cheap to build as possible.
+    __slots__ = ("_obj", "_descriptor", "_dag", "__weakref__")
+
     def __init__(self, obj: Model, descriptor: ComputedFunctionDescriptor):
         self._obj = obj
         self._descriptor = descriptor
-        self._dag = DagManager.get_instance()
+        self._dag = DagManager._instance or DagManager.get_instance()
 
     def __call__(self, *args, **kwargs) -> Any:
         """Evaluate the computed function."""
@@ -136,18 +192,30 @@ class ComputedFunctionAccessor:
         if kwargs:
             raise ValueError("Computed functions do not support keyword arguments for caching")
 
-        # Get or create the node
-        node = self._dag.get_or_create_node(
-            obj=self._obj,
-            method_name=self._descriptor.name,
-            func=self._descriptor.func,
-            flags=self._descriptor.flags,
-            static_deps=self._descriptor.static_deps,
-            args=args,
+        descriptor = self._descriptor
+        if descriptor._defaults is not None:
+            args = descriptor.normalize_args(args)
+
+        # Get or create the node. The lookup is done here, without a lock,
+        # because this is the path every cached read takes. A plain tuple
+        # equals and hashes the same as the NodeKey it stands for, and is
+        # several times cheaper to build.
+        dag = self._dag
+        node = dag._nodes.get(
+            (id(self._obj), descriptor.name, args)  # type: ignore[call-overload]
         )
+        if node is None:
+            node = dag.get_or_create_node(
+                obj=self._obj,
+                method_name=descriptor.name,
+                func=descriptor.func,
+                flags=descriptor.flags,
+                static_deps=descriptor.static_deps,
+                args=args,
+            )
 
         # Evaluate
-        return self._dag.evaluate(node, args)
+        return dag.evaluate(node, args)
 
     def set(self, value: Any, *args: Any) -> None:
         """
@@ -266,6 +334,8 @@ class ComputedFunctionAccessor:
         Without this, set/override/watch on a parameterized cell would
         silently target the ``()``-node, which no call ever reads.
         """
+        if not args and self._descriptor.takes_no_args:
+            return
         signature = self._descriptor.signature
         if signature is None:
             return
@@ -280,13 +350,20 @@ class ComputedFunctionAccessor:
             ) from None
 
     def _get_or_create_node(self, args: Tuple = ()) -> Node:
-        """Get or create the node for this computed function."""
+        """Get or create the node for this computed function.
+
+        ``args`` are completed with the function's defaults first, so the
+        node is the one a call with the same arguments reads.
+        """
+        descriptor = self._descriptor
+        if descriptor._defaults is not None:
+            args = descriptor.normalize_args(args)
         return self._dag.get_or_create_node(
             obj=self._obj,
-            method_name=self._descriptor.name,
-            func=self._descriptor.func,
-            flags=self._descriptor.flags,
-            static_deps=self._descriptor.static_deps,
+            method_name=descriptor.name,
+            func=descriptor.func,
+            flags=descriptor.flags,
+            static_deps=descriptor.static_deps,
             args=args,
         )
 
@@ -352,8 +429,8 @@ class ComputedFunctionAccessor:
     @property
     def _node(self) -> Optional[Node]:
         """Get the node if it exists."""
-        from .core import NodeKey
-        key = NodeKey(id(self._obj), self._descriptor.name, ())
+        args = self._descriptor.normalize_args(())
+        key = NodeKey(id(self._obj), self._descriptor.name, args)
         return self._dag.get_node(key)
 
 

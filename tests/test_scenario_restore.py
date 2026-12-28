@@ -251,6 +251,7 @@ class TestBaseResultsComeBack:
         assert m.Top() == 12.0
         assert log.count('Top') == 3
 
+    @pytest.mark.python_core
     def test_nothing_is_left_behind(self):
         m = Counted()
         m.Top()
@@ -465,6 +466,7 @@ class TestStaleResultsDoNotComeBack:
         inner.__exit__(None, None, None)
         assert m.Top() == 12.0
 
+    @pytest.mark.python_core
     def test_change_already_under_way_on_another_thread(self):
         """A set() that started before the scenario was entered does not
         know to cancel stashed results, so nothing is stashed while it is
@@ -737,6 +739,7 @@ class TestAgainstPlainRecomputation:
     def test_random_session(self, seed):
         run_random_session(seed)
 
+    @pytest.mark.python_core
     def test_the_sessions_do_put_results_back(self):
         """Guard against the comparison passing only because nothing is ever
         restored."""

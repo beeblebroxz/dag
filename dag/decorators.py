@@ -41,6 +41,7 @@ from typing import (
     cast,
 )
 
+from ._backend import CoreBackend
 from .core import DagManager, Node, NodeKey
 from .exceptions import SetValueError, OverrideError
 from .flags import Input, Overridable, Flags
@@ -165,6 +166,19 @@ class ComputedFunctionDescriptor:
         accessor.set(value)
 
 
+# The one DagManager, looked up on first use. It is never replaced (a reset
+# re-initializes it in place), and an accessor is created for every
+# ``obj.Cell`` access, so the lookup is worth saving.
+_MANAGER: Optional[CoreBackend] = None
+
+
+def _manager() -> CoreBackend:
+    global _MANAGER
+    if _MANAGER is None:
+        _MANAGER = DagManager.get_instance()
+    return _MANAGER
+
+
 class ComputedFunctionAccessor:
     """
     Accessor for a computed function on a specific object instance.
@@ -183,7 +197,7 @@ class ComputedFunctionAccessor:
     def __init__(self, obj: Model, descriptor: ComputedFunctionDescriptor):
         self._obj = obj
         self._descriptor = descriptor
-        self._dag = DagManager._instance or DagManager.get_instance()
+        self._dag: CoreBackend = _MANAGER or _manager()
 
     def __call__(self, *args, **kwargs) -> Any:
         """Evaluate the computed function."""
@@ -201,7 +215,7 @@ class ComputedFunctionAccessor:
         # equals and hashes the same as the NodeKey it stands for, and is
         # several times cheaper to build.
         dag = self._dag
-        node = dag._nodes.get(
+        node = dag.find_node(
             (id(self._obj), descriptor.name, args)  # type: ignore[call-overload]
         )
         if node is None:
@@ -311,7 +325,7 @@ class ComputedFunctionAccessor:
         failure.
         """
         self._validate_args(args)
-        self._dag._check_scenario_owner()
+        self._dag.check_scenario_owner()
         node = self._get_or_create_node(args)
         self._dag.invalidate_node(node)
 

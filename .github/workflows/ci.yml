@@ -76,7 +76,7 @@ jobs:
 
     - name: Lint with Ruff
       run: |
-        ruff check dag/ tests/
+        ruff check dag/ tests/ benchmarks/
 
   typecheck:
     runs-on: ubuntu-latest

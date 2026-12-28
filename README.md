@@ -336,6 +336,13 @@ pytest
 Set `DAG_RUN_UI_TESTS=1` to enable the Tkinter UI tests in environments where
 Tk can open windows safely.
 
+To measure the framework's own cost (reads, node creation, `set()`,
+scenarios and a trading-book workload):
+
+```bash
+python benchmarks/core_benchmark.py
+```
+
 ## License
 
 MIT License - see [LICENSE](LICENSE) for details.

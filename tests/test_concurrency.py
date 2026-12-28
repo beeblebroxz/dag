@@ -4,6 +4,8 @@ Tests for thread safety and concurrency.
 
 import threading
 import time
+import pytest
+
 import dag
 
 
@@ -637,6 +639,7 @@ class TestScenarioThreadGuard:
 
         assert len(errors) == 1
 
+    @pytest.mark.python_core
     def test_release_ownership_ignores_non_owner_thread(self):
         from dag.core import DagManager
 
@@ -651,11 +654,11 @@ class TestScenarioThreadGuard:
             t.join()
 
             # A non-owning thread must not be able to clear/decrement ownership.
-            assert mgr._scenario_owner == threading.get_ident()
+            assert mgr.scenario_owner == threading.get_ident()
             assert mgr._scenario_depth == 1
         finally:
             mgr._release_scenario_ownership()  # owner releases
-        assert mgr._scenario_owner is None
+        assert mgr.scenario_owner is None
 
 
 class TestCrossThreadDeadlock:
@@ -799,7 +802,7 @@ class TestChangeDuringEvaluation:
         second, second_results = self._run(m.Slow)
         manager = DagManager.get_instance()
         deadline = time.time() + 5
-        while second.ident not in manager._threads_waiting:
+        while second.ident not in manager.waiting_threads():
             assert time.time() < deadline, "second thread never blocked"
             time.sleep(0.001)
 
@@ -881,10 +884,11 @@ class TestChangeDuringEvaluation:
         assert holder.Total() == 8
         assert len(calls) == 1
 
+    @pytest.mark.python_core
     def test_invalidation_terminates_on_cyclic_in_flight_edges(self):
         """Nodes being evaluated by another thread are passed through without
         changing state, so a cycle among them must not loop forever."""
-        from dag.core import DagManager, NodeState
+        from dag._pycore import DagManager, NodeState
 
         class Model(dag.Model):
             @dag.computed
@@ -995,6 +999,7 @@ class TestInvalidationRaces:
 
         return Model()
 
+    @pytest.mark.python_core
     def test_walk_passes_an_invalid_node_while_another_walk_is_in_progress(self):
         """Another thread's walk has reset Mid and not yet reached Top. A
         walk on this thread must not stop at Mid, or the caller would go on
@@ -1015,6 +1020,7 @@ class TestInvalidationRaces:
         assert m.Top._node.state.name == 'INVALID'
         assert m.Top() == 10
 
+    @pytest.mark.python_core
     def test_walk_stops_at_an_invalid_node_otherwise(self):
         from dag.core import DagManager
 
@@ -1027,12 +1033,13 @@ class TestInvalidationRaces:
         assert top._invalidation_count == before
         assert DagManager.get_instance()._walks == []
 
+    @pytest.mark.python_core
     def test_invalidate_without_the_lock_does_not_erase_an_evaluation(self):
         """When the state lock is busy, invalidate() flips the state without
         it. That must leave an EVALUATING node alone: a node that looked
         INVALID mid-evaluation would stop later walks short of its
         dependents."""
-        from dag import core
+        from dag import _pycore as core
 
         m = self._chain()
         assert m.Top() == 2

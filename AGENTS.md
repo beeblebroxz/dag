@@ -9,7 +9,9 @@ This is a DAG (Directed Acyclic Graph) based dependency tracking and memoization
 ```
 dag/
 ├── __init__.py          # Public API exports
-├── core.py              # DagManager, Node, NodeKey, Scenario
+├── core.py              # Chooses the core (DAG_CORE) and re-exports its classes
+├── _backend.py          # Interface between the core and everything else; NodeKey, NodeState
+├── _pycore.py           # The pure-Python core: DagManager, Node, Scenario
 ├── decorators.py        # @computed decorator, ComputedFunctionDescriptor
 ├── model.py             # Model base class, Registry pattern
 ├── flags.py             # Input, Overridable, Optional, etc.
@@ -47,6 +49,29 @@ pytest -v
 # Run specific test file
 pytest tests/test_basic.py
 ```
+
+Tests marked `python_core` drive private state of `dag/_pycore.py` and are
+skipped on any other core. `tests/test_backend_seam.py` fails if a module
+outside the core uses one of its private names.
+
+## Core and Backends
+
+The core (nodes, edges, evaluation, invalidation, scenarios, thread guards)
+is being given a second, native implementation; see
+`docs/superpowers/specs/2026-12-28-rust-core-design.md` and the plan next to
+it. Only the Python core exists so far.
+
+- `dag/core.py` picks the core at import from `DAG_CORE` (`python`, `rust`,
+  or unset for the best available); `dag.core_backend()` names it.
+- Everything outside the core holds the manager as a `CoreBackend`
+  (`dag/_backend.py`) and may use only what that declares. mypy enforces it.
+  To give another module something new from the core, add it to
+  `CoreBackend`, `NodeView` or `ScenarioCore` and implement it in the core.
+- `DagManager.find_node` is the registry's bound `dict.get`: the cached-read
+  path, so it stays a plain attribute and takes no lock.
+- Benchmarks: `python benchmarks/core_benchmark.py` (about 15 s; `--json`
+  to save). Recorded runs are in `benchmarks/results/`, each with its
+  environment. Compare only runs from the same machine and Python.
 
 ## Coding Conventions
 

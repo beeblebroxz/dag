@@ -688,5 +688,5 @@ class TestSubscriptionChangesDuringDispatch:
         m.A.set(3)
 
         manager = DagManager.get_instance()
-        assert manager._subscriptions == {}
-        assert manager._pending_notifications == set()
+        assert manager.watch_count() == 0
+        assert manager.pending_watch_count() == 0

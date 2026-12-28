@@ -474,7 +474,7 @@ class TestBranchReentry:
                 opt.Price()
 
         mgr = dag.DagManager.get_instance()
-        assert mgr._scenario_owner is None
+        assert mgr.scenario_owner is None
         assert mgr.current_context is None
 
     def test_branch_override_before_entry(self):

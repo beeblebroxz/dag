@@ -55,6 +55,9 @@ where = ["."]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+markers = [
+    "python_core: drives internals of the pure-Python core; skipped on any other core",
+]
 
 [tool.ruff]
 line-length = 100

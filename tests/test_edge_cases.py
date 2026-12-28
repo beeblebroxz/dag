@@ -75,12 +75,12 @@ class TestWeakReferences:
         assert obj.Value() == 1
 
         manager = DagManager.get_instance()
-        assert len(manager._nodes) == 1
+        assert len(manager.nodes()) == 1
 
         del obj
         gc.collect()
 
-        assert len(manager._nodes) == 0
+        assert len(manager.nodes()) == 0
 
 
 class TestContextEdgeCases:
@@ -758,8 +758,8 @@ class TestObjectNodeIndex:
         assert obj.C() == 3
 
         manager = DagManager.get_instance()
-        refs = {id(node.obj_ref) for node in manager._nodes.values()}
-        assert len(manager._nodes) == 3
+        refs = {id(node.obj_ref) for node in manager.nodes()}
+        assert len(manager.nodes()) == 3
         assert len(refs) == 1
 
     def test_gc_removes_only_the_dead_objects_nodes(self):
@@ -775,14 +775,18 @@ class TestObjectNodeIndex:
         del dead
         gc.collect()
 
-        assert {key.obj_id for key in manager._nodes} == {id(alive)}
-        assert dead_id not in manager._object_nodes
-        assert dead_id not in manager._object_refs
-        assert len(manager._object_nodes[id(alive)]) == 3
+        assert {node.key.obj_id for node in manager.nodes()} == {id(alive)}
+        assert len(manager.nodes()) == 3
+        if dag.core_backend() == 'python':
+            # The Python core's own per-object index.
+            assert dead_id not in manager._object_nodes
+            assert dead_id not in manager._object_refs
+            assert len(manager._object_nodes[id(alive)]) == 3
 
         alive.A.set(10)
         assert alive.C() == 12
 
+    @pytest.mark.python_core
     def test_stale_cleanup_callback_is_ignored(self):
         """A callback for a reference that is no longer registered (the id
         now belongs to another object) must not remove the live nodes."""
@@ -795,7 +799,7 @@ class TestObjectNodeIndex:
         manager = DagManager.get_instance()
         manager._cleanup_object_nodes(id(obj), weakref.ref(obj))
 
-        assert len(manager._nodes) == 3
+        assert len(manager.nodes()) == 3
         assert obj.C() == 3
 
     def test_dependent_on_another_object_recomputes_after_gc(self):
@@ -917,7 +921,7 @@ class TestTemporaryModelInsideCell:
         assert holder.Total() == 8
 
         manager = DagManager.get_instance()
-        assert {key.obj_id for key in manager._nodes} == {id(holder)}
+        assert {node.key.obj_id for node in manager.nodes()} == {id(holder)}
 
 
 class TestOptionalDoesNotHideModelErrors:
@@ -1079,7 +1083,7 @@ class TestDependencyDepth:
             with pytest.raises(dag.RecursionDepthError):
                 chain.F(100)
 
-        states = {node.state for node in DagManager.get_instance()._nodes.values()}
+        states = {node.state for node in DagManager.get_instance().nodes()}
         assert NodeState.EVALUATING not in states
 
         assert chain.F(100) == 100
@@ -1110,6 +1114,7 @@ class TestNodeCost:
 
         return Model()
 
+    @pytest.mark.python_core
     def test_node_has_no_instance_dict_or_lock_of_its_own(self):
         m = self._model()
         m.Double()
@@ -1118,6 +1123,7 @@ class TestNodeCost:
         assert not hasattr(node, '_condition')
         assert not hasattr(m.Double, '__dict__')
 
+    @pytest.mark.python_core
     def test_edge_sets_are_created_on_demand(self):
         m = self._model()
         m.X.set(5)
@@ -1146,8 +1152,9 @@ class TestNodeCost:
         # leaves room for other Python versions.
         assert (after - before) / count < 900
 
+    @pytest.mark.python_core
     def test_cached_read_takes_no_lock(self):
-        from dag import core
+        from dag import _pycore as core
 
         m = self._model()
         assert m.Double() == 2

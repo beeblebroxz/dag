@@ -54,7 +54,8 @@ See the individual module documentation for more details.
 """
 
 from .model import Model, Registry, RegistryMixin
-from .core import Scenario, DagManager, Node, NodeKey, scenario, flush
+from ._backend import CoreBackend
+from .core import Scenario, DagManager, Node, NodeKey, core_backend, scenario, flush
 from .decorators import ComputedFunctionAccessor, ComputedFunctionDescriptor, NodeChange, computed
 from .exceptions import (
     ScenarioError,
@@ -98,6 +99,7 @@ __all__ = [
     "ComputedFunctionAccessor",
     "Scenario",
     "DagManager",
+    "core_backend",
     "Node",
     "NodeKey",
     "NodeChange",
@@ -187,7 +189,7 @@ def filter_nodes(
 
     Similar to dag.filter(sandra.cells.MarketInterface, p.Price) from the spec.
     """
-    manager = DagManager.get_instance()
+    manager: CoreBackend = DagManager.get_instance()
     root = root_accessor._node
     if root is None:
         return []
@@ -238,13 +240,13 @@ def get_model_nodes(model: Model) -> list:
         - outputs: List of method names that depend on this node
     """
     nodes = []
-    mgr = DagManager.get_instance()
-    for key, node in mgr._nodes.items():
-        if key.obj_id == id(model):
+    mgr: CoreBackend = DagManager.get_instance()
+    for node in mgr.nodes():
+        if node.key.obj_id == id(model):
             nodes.append({
                 'name': node.method_name,
                 'state': node.state.name.lower(),
-                'value': repr(node._value) if node._value is not NO_VALUE else 'None',
+                'value': repr(node.value) if node.value is not NO_VALUE else 'None',
                 'inputs': [k.method_name for k in node.inputs],
                 'outputs': [k.method_name for k in node.outputs],
             })

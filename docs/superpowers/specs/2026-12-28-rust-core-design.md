@@ -1,7 +1,8 @@
 # Design: a Rust core behind the Python API
 
 - **Date:** 2026-12-28
-- **Status:** Draft, for review. Nothing is built.
+- **Status:** Approved 2026-12-28. Phase 1 (benchmarks and seam) is done; see
+  [the plan](../plans/2026-12-28-rust-core.md). No Rust yet.
 - **Scope:** `dag/core.py` moves to a native extension. The public API, the
   decorators, the parser, `Model`/`Registry`, `Branch`/`OverrideSet` and the
   UI bindings stay in Python and keep their behaviour.

@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, Generator, List, Literal, Optional, Tuple
 
+from ._backend import CoreBackend
 from .core import Scenario, DagManager, scenario as create_scenario
 from .decorators import ComputedFunctionAccessor
 from .exceptions import OverrideError, ScenarioError
@@ -101,7 +102,7 @@ class Branch:
     """
 
     def __init__(self, parent: Optional[Branch] = None):
-        self._dag = DagManager.get_instance()
+        self._dag: CoreBackend = DagManager.get_instance()
         self._branch_id = self._dag.next_layer_id()
         self._parent = parent
         self._overrides: Dict[Tuple[int, str, Tuple[Any, ...]], Override] = {}
@@ -223,23 +224,18 @@ def get_overrides() -> OverrideSet:
 
     Useful for serializing scenario state for distributed computation.
     """
-    dag = DagManager.get_instance()
+    dag: CoreBackend = DagManager.get_instance()
     override_set = OverrideSet()
 
     # Outermost scenario first. A node overridden several times, in one
     # scenario or in nested ones, appears once with its current value.
-    unique_nodes = {
-        node.key: node
-        for ctx in dag.active_scenarios
-        for node, _old_value in ctx._tweaks
-    }
-    for node in unique_nodes.values():
+    for node, value in dag.overrides_in_effect():
         obj = node.obj_ref()
         if obj is not None:
             override_set.add(
                 obj=obj,
                 method_name=node.method_name,
-                value=dag.get_tweak_value(node.key),
+                value=value,
                 args=node.key.args,
             )
 
@@ -275,7 +271,7 @@ def untracked(func: Callable[[], Any]) -> Any:
     Usage:
         result = dag.untracked(lambda: self.SomeMethod())
     """
-    dag = DagManager.get_instance()
+    dag: CoreBackend = DagManager.get_instance()
     caller_key = dag.enter_untracked()
     try:
         return func()

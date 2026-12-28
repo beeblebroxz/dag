@@ -548,8 +548,8 @@ class TestBindingDestroy:
 
         node = calc.Value._node
         mgr = dag.DagManager.get_instance()
-        assert mgr._subscriptions.get(node.key), "binding should be subscribed"
+        assert mgr.watch_count(node.key) == 1, "binding should be subscribed"
 
         binding.destroy()
-        assert not mgr._subscriptions.get(node.key), \
+        assert mgr.watch_count(node.key) == 0, \
             "destroy() must remove the subscription"

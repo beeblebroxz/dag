@@ -1462,7 +1462,7 @@ class DagManager:
             # run a base walk that drops this entry.
             if stash.pop(current, None) is not entry:
                 continue
-            node = entry.node
+            node: Node = entry.node
             if self._nodes.get(current) is not node:
                 continue
             if not self._inputs_show_the_same(entry):

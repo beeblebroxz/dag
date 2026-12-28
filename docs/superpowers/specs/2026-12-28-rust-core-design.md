@@ -27,6 +27,29 @@ frame: `evaluate`, `get_or_create_node`, `_mark_stale_in_scenario` and
 same costs seen from a real workload (node creation on first read, cached
 reads in a sum over positions, `set()` when recording trades).
 
+## The same costs in `lattice`
+
+`lattice` (at `3f4cf34`) is the pricing and trading library built on dag.
+Its 510 tests pass against dag at `a9d46d2`. A workload of 20 books, 250
+symbols and 20,000 trades, and a 200-option book, on the same machine. The
+split is cProfile's own time by source file; "other" is built-ins and the
+standard library, most of it `dict`, `set` and lock calls made from dag:
+
+| | Time | In dag | In lattice | Other |
+|---|---:|---:|---:|---:|
+| Record 20,000 trades | 1,036 ms | 59% | 13% | 28% |
+| First read of 6 summary values on 20 books | 328 ms | 76% | 4% | 20% |
+| Re-read, nothing changed | 0.1 ms | | | |
+| 50 price ticks, each followed by 3 values on 20 books | 957 ms | 63% | 12% | 25% |
+| 200-option book: delta, gamma, vega, first time | 54 ms | 72% | 6% | 22% |
+| 20 spot ticks, each followed by 3 Greeks and P&L | 20.5 ms | 68% | 10% | 21% |
+| Every predefined stress scenario on that book | 297 ms | 71% | 4% | 25% |
+
+So in the real workload dag's bookkeeping is 60–75% of the time before
+counting the built-ins it calls, and the dominant operations are the ones the
+prototype speeds up most: node creation, `set()`, recompute and scenarios.
+Cached re-reads are already negligible there.
+
 ## What a native core buys: a measured floor
 
 A throwaway PyO3 prototype (about 250 lines, not in the repository) with nodes
@@ -66,6 +89,8 @@ that `obj.Cell()` works as it does today:
    - cached read through `obj.Cell()`: at least 2x
    - bump-and-reval in a scenario: at least 5x
    - memory per node: no worse than today
+   - `lattice`: its test suite passes, and its trade-recording and
+     price-tick workloads are at least 2x faster end to end
 5. A failure in the native core is a Python exception, never a crash.
 
 ## Non-goals
@@ -132,6 +157,8 @@ implement, and everything outside the core uses only that:
 | `watch`, `unwatch`, `flush` | accessor, UI bindings |
 | `nodes()`, and on a handle: `key`, `method_name`, `state`, `value`, `inputs`, `outputs`, `obj_ref` | diagnostics in `__init__.py`, watch callbacks, tests |
 | `reset()` | `dag.reset` |
+| `accessor._node` (the node or `None`, without creating it) and `node.has_set_value` | `lattice` (`workflows/activities.py`) |
+| `Model._computed_functions_`, and `flags` and `func` on a descriptor | `lattice` (store, workflows, UI); these are in `decorators.py` and `model.py`, which do not move |
 
 `Node`, `NodeKey`, `NodeState`, `DagManager` and `Scenario` stay importable
 from `dag` and `dag.core`. This step changes no behaviour and is worth having
@@ -364,9 +391,13 @@ Rust is opt-in (`DAG_CORE=rust`) until phase 5.
    least one release after Rust becomes the default, then decided on
    evidence (how often the fallback is used, how much it costs to keep in
    step).
-2. **Does `lattice` use private state** (`DagManager._nodes`, node
-   attributes)? If so, those uses join the seam. It should also be the
-   workload behind the release decision.
+2. **Answered 2026-12-28: `lattice` barely touches private state.** Outside
+   the public API it uses only `accessor._node`, `node.has_set_value`,
+   `Model._computed_functions_` and a descriptor's `flags` and `func`; all
+   are listed in the seam. Its tests use `dag.reset` and nothing private.
+   The workload above goes into the benchmark harness, and the release gate
+   adds: `lattice`'s suite passes on the Rust core, and "record 20,000
+   trades" and "50 price ticks" are each at least 2x faster end to end.
 3. **Minimum Python.** `pyproject.toml` says 3.9. The PyO3 release has to
    support 3.9 with the stable ABI; LiveTable is on PyO3 0.22, which does.
    Using the same PyO3 version in both keeps the later link simple.
